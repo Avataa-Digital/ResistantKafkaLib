@@ -92,7 +92,7 @@ except ResistantKafkaError:
 | `ResistantKafkaError` | base of all of them — never raised directly |
 | `KafkaConnectionError` | a consumer could not be created or started: Kafka refused the configuration, or none of the consumers came up |
 | `KafkaMessageError` | processing a message failed and `raise_error=True` |
-| `ConfigurationError` | the configuration given to the library cannot be used |
+| `ConfigurationError` | the configuration given to the library cannot be used — e.g. no topic to subscribe to, or an empty topic name |
 | `MessageSerializationError` | a message could not be serialized for sending |
 | `MessageDeserializationError` | a consumed message could not be deserialized |
 | `TokenIsNotValid` | the received token did not pass verification |
@@ -143,6 +143,45 @@ message type differ from each other.
 
 ###
 
+### 📚 Several topics in one processor
+
+Since `0.9.8b19` one processor can subscribe to a **list of topics**. This fits topics
+that carry the same messages and need the same handling — for example a geo-redundant
+setup, where the producers of each site write to their own topic, only one site writes at
+a time, and the consumer has to read whichever topic is active:
+
+```commandline
+from resistant_kafka_avataa import ConsumerConfig
+from resistant_kafka_avataa.message_desirializers import MessageDeserializer
+
+config = ConsumerConfig(
+    topics_to_subscribe=['inventory.changes.site-a', 'inventory.changes.site-b'],
+    processor_name='InventoryChangesProcessor',
+    **consumer_config
+)
+deserializers = MessageDeserializer(topics=config.topics_to_subscribe)
+deserializers.register_protobuf_deserializer(InventoryChange)
+
+processor = InventoryChangesProcessor(config=config, deserializers=deserializers)
+```
+
+What to keep in mind:
+
+- **all listed topics must live on the one cluster** given in `bootstrap_servers`. For the
+  same topic on two clusters, create two processors with different `bootstrap_servers`;
+- messages of all listed topics go through one `process()` **one after another**. If the
+  topics need independent handling, so that a slow one does not hold back the others,
+  use a processor per topic (section above);
+- `message.topic()` tells which topic a message came from, and `MessageDeserializer`
+  picks the registered deserializer by that topic;
+- Kafka keeps order within a partition, **never between topics**. If the active site
+  switches while the old topic still has unread messages, a newer event from the new
+  topic can be processed before an older one from the old topic;
+- duplicate names are subscribed once; an empty list or an empty name raises
+  `ConfigurationError` when the processor or the deserializer is created.
+
+###
+
 # Consumer Initializer
 
 ## First Step. Add enviroments
@@ -160,7 +199,7 @@ from resistant_kafka.consumer_schemas import ConsumerConfig
 
 process_task_1 = KafkaMessage1Processor(
     config=ConsumerConfig(
-        topic_to_subscribe='KafkaTesterProducer1',
+        topics_to_subscribe=['KafkaTesterProducer1'],
         processor_name='KafkaProcessor1',
         bootstrap_servers='localhost:9093',
         group_id='LocalTester1',
@@ -170,7 +209,7 @@ process_task_1 = KafkaMessage1Processor(
 
 process_task_2 = KafkaMessage2Processor(
     config=ConsumerConfig(
-        topic_to_subscribe='KafkaTesterProducer2',
+        topics_to_subscribe=['KafkaTesterProducer2'],
         processor_name='KafkaProcessor2',
         bootstrap_servers='localhost:9093',
         group_id='LocalTester1',
@@ -179,6 +218,30 @@ process_task_2 = KafkaMessage2Processor(
 )
 
 ```
+
+### Upgrading from a single topic (`0.9.8b19`)
+
+Up to `0.9.8b18` a processor took exactly one topic. The single-topic names still work
+and are read as a one-element list, but they are deprecated and **removed in `0.10.0`**:
+
+| Up to `0.9.8b18` | Since `0.9.8b19` |
+|---|---|
+| `ConsumerConfig(topic_to_subscribe='name')` | `ConsumerConfig(topics_to_subscribe=['name'])` |
+| `MessageDeserializer(topic='name')` | `MessageDeserializer(topics=['name'])` |
+| `MessageDeserializer(topic=config.topic_to_subscribe)` | `MessageDeserializer(topics=config.topics_to_subscribe)` |
+| `deserializers.topic` | `deserializers.topics` (a tuple) |
+
+Set one of the two names, not both — that raises `ConfigurationError`. The old names emit
+a `DeprecationWarning`. Python hides that category by default outside `__main__`, so it
+shows up in a `pytest` run but **not in a running service**: check the test output, or
+start the service once with `python -W default::DeprecationWarning`.
+
+Two more things changed:
+
+- the topic stored in Redis for a failed message is the topic of that message, not the
+  one from the configuration (with one topic they are the same);
+- the subscription log line reads `subscribed to the topics ...` and lists all of them,
+  even when there is only one — update any alert that matches the old text.
 
 ##
 
@@ -242,7 +305,7 @@ from resistant_kafka.consumer import init_kafka_connection
 
 process_task_1 = KafkaMessageProcessor1(
     config=ConsumerConfig(
-        topic_to_subscribe='TOPIC_NAME_1',
+        topics_to_subscribe=['TOPIC_NAME_1'],
         processor_name='KafkaMessageProcessor1',
         **consumer_config
     )
@@ -250,7 +313,7 @@ process_task_1 = KafkaMessageProcessor1(
 
 process_task_2 = KafkaMessageProcessor2(
     config=ConsumerConfig(
-        topic_to_subscribe='TOPIC_NAME_2',
+        topics_to_subscribe=['TOPIC_NAME_2'],
         processor_name='KafkaMessageProcessor2',
         **consumer_config
     )
@@ -306,17 +369,18 @@ with suppress(asyncio.CancelledError, Exception):
 
 ### What happens when the topic does not exist
 
-Before subscribing, every processor checks that its topic is present on the cluster. A
-missing topic is **a warning, not a startup failure**: the topic may be created later by
-a producer or an administrator, and the subscription starts reading as soon as it
+Before subscribing, every processor checks that its topics are present on the cluster,
+with one metadata request for all of them. A missing topic is **a warning, not a startup
+failure**, and each missing topic gets its own warning: the topic may be created later
+by a producer or an administrator, and the subscription starts reading it as soon as it
 appears. The same applies when cluster metadata cannot be fetched at all — the consumer
 subscribes anyway and librdkafka keeps reconnecting.
 
 ```text
 WARNING - resistant_kafka_avataa.consumer - DocumentsChangesProcessor: topic
 'documents.changes' does not exist on localhost:9092. The consumer stays subscribed
-and starts reading as soon as the topic appears; until then it consumes nothing.
-Check the topic name if this is unexpected.
+and starts reading as soon as the topic appears; until then it consumes nothing from
+it. Check the topic name if this is unexpected.
 ```
 
 The positive signal to look for is the subscription line, logged once partitions are
@@ -324,7 +388,7 @@ assigned. If it never appears, the processor is not reading anything:
 
 ```text
 INFO - resistant_kafka_avataa.consumer - DocumentsChangesProcessor successfully
-subscribed to the topic documents.changes
+subscribed to the topics documents.changes
 ```
 
 Consumers are started concurrently, and one that fails to start is logged and skipped
@@ -403,7 +467,7 @@ from resistant_kafka_avataa.message_desirializers import MessageDeserializer
 
 deserializers_producer = MessageDeserializer(
     schema_registry_url="https://localhost:8081",
-    topic='KafkaTesterProducer1'
+    topics=['KafkaTesterProducer1']
 )
 deserializers_producer.register_protobuf_deserializer(ProtoFileWithData_1)
 deserializers_producer.register_protobuf_deserializer(ProtoFileWithData_2)
@@ -411,7 +475,7 @@ deserializers_producer.register_protobuf_deserializer(ProtoFileWithData_2)
 
 process_task_1 = KafkaMessage1Processor(
     config=ConsumerConfig(
-        topic_to_subscribe='KafkaTesterProducer1',
+        topics_to_subscribe=['KafkaTesterProducer1'],
         processor_name='KafkaProcessor1',
         **consumer_config
     ),
@@ -424,7 +488,7 @@ process_task_1 = KafkaMessage1Processor(
 from resistant_kafka_avataa.message_desirializers import MessageDeserializer
 
 deserializers_producer_2 = MessageDeserializer(
-    topic='KafkaTesterProducer2'
+    topics=['KafkaTesterProducer2']
 )
 ```
 
@@ -474,7 +538,7 @@ redis_store_config = RedisStoreConfig(
 
 process_task = KafkaMessageProcessor(
     config=ConsumerConfig(
-        topic_to_subscribe='KafkaTesterProducer1',
+        topics_to_subscribe=['KafkaTesterProducer1'],
         processor_name='KafkaProcessor1',
         bootstrap_servers='localhost:9093',
         group_id='LocalTester1',
@@ -500,6 +564,12 @@ class KafkaMessageProcessor(ConsumerInitializer):
         # HERE YOU PROCESS KAFKA MESSAGES
         pass
 ```
+
+`store_error_messages` is `True` by default. Without `redis_store_config` such a processor
+raises `ConfigurationError` on its first `process()` call — pass
+`@kafka_processor(store_error_messages=False)` if you do not use Redis. Up to `0.9.8b18`
+the same mistake surfaced as an `AttributeError` instead, because the field defaulted to
+`False` rather than `None`.
 
 ##
 
@@ -677,7 +747,7 @@ class KafkaMessage1Processor(ConsumerInitializer):
         print('-----------------------------')
         print('KEY', message_key)
         print('VALUE', message_value)
-        print('CONSUMER', self._config.topic_to_subscribe)
+        print('TOPIC', message.topic())
         print('-----------------------------')
 
 
@@ -698,23 +768,23 @@ class KafkaMessage2Processor(ConsumerInitializer):
         print('-----------------------------')
         print('KEY', message_key)
         print('VALUE', message_value)
-        print('PRODUCER', self._config.topic_to_subscribe)
+        print('TOPIC', message.topic())
         print('-----------------------------')
 
 
 deserializers_producer_1 = MessageDeserializer(
     schema_registry_url='http://localhost:8081',
-    topic='KafkaTesterProducer1'
+    topics=['KafkaTesterProducer1']
 )
 deserializers_producer_1.register_protobuf_deserializer(ProtoFileToDeserialize)
 
 deserializers_producer_2 = MessageDeserializer(
-    topic='KafkaTesterProducer2'
+    topics=['KafkaTesterProducer2']
 )
 
 process_task_1 = KafkaMessage1Processor(
     config=ConsumerConfig(
-        topic_to_subscribe='KafkaTesterProducer1',
+        topics_to_subscribe=['KafkaTesterProducer1'],
         processor_name='KafkaProcessor1',
         bootstrap_servers='localhost:9093',
         group_id='LocalTester1',
@@ -728,7 +798,7 @@ process_task_1 = KafkaMessage1Processor(
 
 process_task_2 = KafkaMessage2Processor(
     config=ConsumerConfig(
-        topic_to_subscribe='KafkaTesterProducer2',
+        topics_to_subscribe=['KafkaTesterProducer2'],
         processor_name='KafkaProcessor2',
         bootstrap_servers='localhost:9093',
         group_id='LocalTester1',

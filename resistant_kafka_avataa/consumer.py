@@ -4,7 +4,6 @@ import functools
 import logging
 import uuid
 from abc import abstractmethod
-from asyncio import Future
 from typing import Any
 
 from confluent_kafka import Consumer, KafkaException, cimpl
@@ -15,7 +14,10 @@ from resistant_kafka_avataa.common_exceptions import (
     KafkaConnectionError,
 )
 from resistant_kafka_avataa.common_schemas import RedisMessage
-from resistant_kafka_avataa.consumer_schemas import ConsumerConfig
+from resistant_kafka_avataa.consumer_schemas import (
+    ConsumerConfig,
+    resolve_topics,
+)
 from resistant_kafka_avataa.logger import configure_logger
 from resistant_kafka_avataa.message_desirializers import MessageDeserializer
 
@@ -36,7 +38,9 @@ _EXPECTED_START_ERRORS = (KafkaConnectionError, KafkaException)
 
 class ConsumerInitializer:
     def __init__(
-        self, config: ConsumerConfig, deserializers: MessageDeserializer = None
+        self,
+        config: ConsumerConfig,
+        deserializers: MessageDeserializer | None = None,
     ) -> None:
         """
         Initializes and manages a Kafka consumer based on the given configuration.
@@ -45,9 +49,20 @@ class ConsumerInitializer:
         :param deserializers: Deserializers objects for deserializing Kafka messages
                             (custom deserializers are supported, and default string too)
 
+        :raises ConfigurationError: if the configuration names no usable topic.
         :raises KafkaConnectionError: if the configuration is not accepted by
                                       Kafka.
         """
+        # Resolved before the client is built: a configuration error raised
+        # after it would leave a librdkafka client nobody closes.
+        self._topics = resolve_topics(
+            topics=config.topics_to_subscribe,
+            topic=config.topic_to_subscribe,
+            owner=config.processor_name,
+            old_name="ConsumerConfig.topic_to_subscribe",
+            new_name="topics_to_subscribe",
+        )
+
         try:
             self._consumer = Consumer(self._set_consumer_config(config=config))
         except KafkaException as ex:
@@ -58,7 +73,6 @@ class ConsumerInitializer:
                 f"accepted by Kafka: {ex}"
             ) from ex
 
-        self._topic_to_subscribe = config.topic_to_subscribe
         self._config = config
         self._deserializers = deserializers
 
@@ -92,12 +106,12 @@ class ConsumerInitializer:
 
     def _connection_flag_method(self, *args) -> None:
         """
-        Logs a message when the consumer has successfully subscribed to the topic.
+        Logs a message when the consumer has successfully subscribed to its topics.
         """
         _logger.info(
-            "%s successfully subscribed to the topic %s",
+            "%s successfully subscribed to the topics %s",
             self._config.processor_name,
-            self._config.topic_to_subscribe,
+            ", ".join(self._topics),
         )
 
     def _fetch_cluster_metadata(self) -> Any:
@@ -127,50 +141,53 @@ class ConsumerInitializer:
             timeout=_TOPIC_METADATA_TIMEOUT_SECONDS
         )
 
-    async def _check_topic_is_available(self) -> None:
+    async def _check_topics_are_available(self) -> None:
         """
-        Reports a missing topic as a warning without stopping the consumer.
+        Reports each missing topic as a warning without stopping the consumer.
 
         Neither a missing topic nor an unreachable broker is treated as a
         startup failure: the topic may be created later, and the subscription
         below picks it up as soon as it appears. A configuration Kafka refuses
         cannot be met here at all — the client is built in ``__init__``, which
         fails there.
+
+        The metadata is fetched once for all topics.
         """
         try:
             metadata = await asyncio.to_thread(self._fetch_cluster_metadata)
         except KafkaException as ex:
             _logger.warning(
-                "%s: could not check whether topic %r exists on %s: %s. "
+                "%s: could not check whether topics %s exist on %s: %s. "
                 "Subscribing anyway.",
                 self._config.processor_name,
-                self._topic_to_subscribe,
+                ", ".join(self._topics),
                 self._config.bootstrap_servers,
                 ex,
             )
             return
 
-        if self._topic_to_subscribe in metadata.topics:
-            return
+        for topic in self._topics:
+            if topic in metadata.topics:
+                continue
 
-        _logger.warning(
-            "%s: topic %r does not exist on %s. The consumer stays "
-            "subscribed and starts reading as soon as the topic appears; "
-            "until then it consumes nothing. Check the topic name if this "
-            "is unexpected.",
-            self._config.processor_name,
-            self._topic_to_subscribe,
-            self._config.bootstrap_servers,
-        )
+            _logger.warning(
+                "%s: topic %r does not exist on %s. The consumer stays "
+                "subscribed and starts reading as soon as the topic appears; "
+                "until then it consumes nothing from it. Check the topic name "
+                "if this is unexpected.",
+                self._config.processor_name,
+                topic,
+                self._config.bootstrap_servers,
+            )
 
     async def start(self) -> None:
         """
-        Checks the topic and subscribes the consumer to it.
+        Checks the topics and subscribes the consumer to them.
         """
-        await self._check_topic_is_available()
+        await self._check_topics_are_available()
 
         self._consumer.subscribe(
-            topics=[self._topic_to_subscribe],
+            topics=list(self._topics),
             on_assign=self._connection_flag_method,
         )
 
@@ -199,12 +216,12 @@ class ConsumerInitializer:
         return False
 
     @staticmethod
-    async def get_message(consumer: Consumer) -> Future:
+    async def get_message(consumer: Consumer) -> cimpl.Message | None:
         """
         Asynchronously polls a message from the Kafka topic.
         :param consumer: Kafka consumer instance.
 
-        :returns: FutureAsync future
+        :returns: The polled message, or None if the poll timed out.
         """
         loop = asyncio.get_running_loop()
         poll = functools.partial(consumer.poll, 1.0)
@@ -341,7 +358,13 @@ def __process_kafka_error_message(
         if message is not None
         else default_no_message
     )
-    msg_topic = message.topic() if message is not None else default_no_message
+    # With several topics the configuration no longer says where a message
+    # came from; only the message itself does. topic() is None on events
+    # that carry no topic, and Redis rejects None, so the configured topics
+    # stand in there as they do when there is no message at all.
+    msg_topic = message.topic() if message is not None else None
+    if msg_topic is None:
+        msg_topic = ", ".join(self._topics)
     msg_offset = message.offset() if message is not None else default_no_message
     msg_partition = (
         message.partition() if message is not None else default_no_message
@@ -352,7 +375,7 @@ def __process_kafka_error_message(
             error_datetime + "____" + str(uuid.uuid4()),
             mapping=RedisMessage(
                 processor=self._config.processor_name,
-                topic=self._config.topic_to_subscribe,
+                topic=msg_topic,
                 error_message=error_message,
                 error_type=error_type,
                 error_datetime=error_datetime,

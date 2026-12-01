@@ -124,15 +124,19 @@ def test_base_is_exported_from_the_package_root() -> None:
 
 
 def test_missing_redis_config_raises_a_package_exception() -> None:
-    """A misconfiguration is reported as ConfigurationError, not bare Exception."""
+    """A missing Redis config is ConfigurationError, with the default left as is.
+
+    The config must not set redis_store_config at all: up to 0.9.8b18 the
+    default was False, which the "is None" check let through, and the first
+    message then failed with AttributeError instead.
+    """
     # Arrange
     config = ConsumerConfig(
-        topic_to_subscribe="documents.changes",
+        topics_to_subscribe=["documents.changes"],
         processor_name="DocumentsChangesProcessor",
         bootstrap_servers="localhost:9092",
         group_id="test-group",
     )
-    config.redis_store_config = None
 
     # Act / Assert — catchable by the base, as the contract promises
     with pytest.raises(ResistantKafkaError) as caught:

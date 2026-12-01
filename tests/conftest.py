@@ -13,10 +13,10 @@ def redis_mock() -> MagicMock:
 
 @pytest.fixture
 def consumer_self_mock() -> MagicMock:
-    """Consumer instance mock with _config (processor_name, topic_to_subscribe)."""
+    """Consumer instance mock with _config.processor_name and _topics."""
     mock = MagicMock()
     mock._config.processor_name = "test_processor"
-    mock._config.topic_to_subscribe = "test-topic"
+    mock._topics = ("test-topic",)
     return mock
 
 

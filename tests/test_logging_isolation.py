@@ -135,7 +135,7 @@ def test_processing_error_logs_no_message_key_or_value_at_any_level(
     # Arrange
     consumer = MagicMock()
     consumer._config.processor_name = "DocumentsChangesProcessor"
-    consumer._config.topic_to_subscribe = "documents.changes"
+    consumer._topics = ("documents.changes",)
 
     # Act
     with caplog.at_level(logging.DEBUG, logger=PACKAGE_LOGGER_NAME):

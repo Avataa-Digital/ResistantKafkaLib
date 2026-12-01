@@ -9,6 +9,7 @@ from google.protobuf import json_format
 from resistant_kafka_avataa.common_exceptions import (
     MessageDeserializationError,
 )
+from resistant_kafka_avataa.consumer_schemas import resolve_topics
 from resistant_kafka_avataa.logger import configure_logger
 
 _SCHEMA_REGISTRY_VALUE_FLAG = 0
@@ -22,16 +23,33 @@ class MessageDeserializer:
 
     def __init__(
         self,
-        topic: str,
+        topic: str | None = None,
         schema_registry_url: str | None = None,
+        topics: list[str] | None = None,
     ):
+        """
+        :param topic: Deprecated since 0.9.8b19, removed in 0.10.0: use
+                      ``topics=[topic]``. Kept first so that positional calls
+                      keep working until then. Set exactly one of the two.
+        :param schema_registry_url: Schema Registry address; without it messages
+                                    are parsed by ``DefaultMessageDeserializer``.
+        :param topics: Topics whose messages this object deserializes.
+
+        :raises ConfigurationError: if no usable topic is given.
+        """
+        self.topics = resolve_topics(
+            topics=topics,
+            topic=topic,
+            owner="MessageDeserializer",
+            old_name="MessageDeserializer(topic=...)",
+            new_name="topics",
+        )
+        # Kept for code that still reads the single topic; removed in 0.10.0.
+        self.topic = self.topics[0]
         self.schema_registry_client = None
-        self.topic = topic
         self.deserializers: dict[
             str,
-            dict[
-                str, Optional[ProtobufDeserializer, DefaultMessageDeserializer]
-            ],
+            dict[str, ProtobufDeserializer | DefaultMessageDeserializer],
         ] = defaultdict(dict)
         self.proto_deserializers: dict = dict()
         self.logger = configure_logger(__name__)
@@ -49,37 +67,38 @@ class MessageDeserializer:
         message_type: Type[Any],
     ) -> None:
         """
-        According to the message type, register a deserializer for a topic by deserializer:
+        According to the message type, register a deserializer for every topic by deserializer:
             - custom (by added files in "deserializers" attribute)
             - default (by adding "DefaultMessageDeserializer", which serializes messages as string)
         """
         if self.schema_registry_client:
-            self.deserializers[self.topic][message_type.__name__] = (
-                ProtobufDeserializer(
-                    message_type=message_type,
-                    schema_registry_client=self.schema_registry_client,
-                    conf={"use.deprecated.format": False},
-                )
+            deserializer = ProtobufDeserializer(
+                # confluent annotates this as a Message instance, but it takes
+                # the generated class, as its own docstring says.
+                message_type=message_type,  # ty: ignore[invalid-argument-type]
+                schema_registry_client=self.schema_registry_client,
+                conf={"use.deprecated.format": False},
             )
 
         else:
-            self.deserializers[self.topic][message_type.__name__] = (
-                DefaultMessageDeserializer(
-                    message_type=message_type,
-                )
+            deserializer = DefaultMessageDeserializer(
+                message_type=message_type,
             )
+
+        for topic in self.topics:
+            self.deserializers[topic][message_type.__name__] = deserializer
         self.proto_deserializers[message_type.__name__] = message_type
 
         self.logger.info(
-            "Registered new deserializer for topic %s and key %s",
-            self.topic,
+            "Registered new deserializer for topics %s and key %s",
+            ", ".join(self.topics),
             message_type.__name__,
         )
 
     def deserialize(
         self,
         message: Any,
-        key: str = None,
+        key: str | None = None,
     ) -> Any:
         """
         Main function for deserialization messages from Kafka.
@@ -92,20 +111,24 @@ class MessageDeserializer:
                 else "unknown"
             )
 
+        # With one topic every message a consumer reads comes from it, so the
+        # message is not asked: services' tests pass mocks without topic().
+        topic = self.topic if len(self.topics) == 1 else message.topic()
+
         not_registered_topic = (
-            self.topic not in self.deserializers
-            or key not in self.deserializers[self.topic]
+            topic not in self.deserializers
+            or key not in self.deserializers[topic]
         )
 
         if not_registered_topic:
             raise MessageDeserializationError(
-                f"No deserializer registered for topic {self.topic}"
+                f"No deserializer registered for topic {topic}"
             )
 
-        deserializer = self.deserializers[self.topic][key]
+        deserializer = self.deserializers[topic][key]
         return deserializer(
             message.value(),
-            SerializationContext(self.topic, MessageField.VALUE),
+            SerializationContext(topic, MessageField.VALUE),
         )
 
     def deserialize_to_dict(self, message: Any):

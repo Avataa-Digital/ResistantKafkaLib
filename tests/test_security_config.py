@@ -106,7 +106,7 @@ def test_consumer_config_includes_ssl_fields_when_set() -> None:
     """ConsumerInitializer passes SSL certificate paths into confluent config."""
     # Arrange
     config: ConsumerConfig = ConsumerConfig(
-        topic_to_subscribe="test-topic",
+        topics_to_subscribe=["test-topic"],
         processor_name="test-processor",
         bootstrap_servers="localhost:9093",
         group_id="test-group",
@@ -129,3 +129,22 @@ def test_consumer_config_includes_ssl_fields_when_set() -> None:
     assert result["ssl.ca.location"] == "/ca.pem"
     assert result["ssl.key.password"] == "pass"
     assert "ssl.certificate.location" not in result
+
+
+def test_consumer_config_without_security_config_has_no_security_keys() -> None:
+    """Left at its default, security_config adds nothing to the confluent config."""
+    # Arrange
+    config: ConsumerConfig = ConsumerConfig(
+        topics_to_subscribe=["test-topic"],
+        processor_name="test-processor",
+        bootstrap_servers="localhost:9092",
+        group_id="test-group",
+    )
+
+    # Act
+    result: dict = ConsumerInitializer._set_consumer_config(config=config)
+
+    # Assert
+    assert config.security_config is None
+    assert "security.protocol" not in result
+    assert "sasl.mechanisms" not in result

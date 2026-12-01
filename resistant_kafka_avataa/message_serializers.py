@@ -19,7 +19,7 @@ class MessageSerializer:
         "use.deprecated.format": False
     }
 
-    def __init__(self, topic: str, schema_registry_url: str = None):
+    def __init__(self, topic: str, schema_registry_url: str | None = None):
 
         self._schema_registry_url = schema_registry_url
         self._topic = topic

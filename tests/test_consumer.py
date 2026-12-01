@@ -170,3 +170,53 @@ def test_process_kafka_error_message_with_none_message_does_not_raise(
     mapping = redis_mock.hset.call_args[1]["mapping"]
     assert mapping["message_key"] == "<no message>"
     assert mapping["message_value"] == "<no message>"
+
+
+def test_error_store_records_the_topic_of_the_message(
+    consumer_self_mock: MagicMock,
+    redis_mock: MagicMock,
+) -> None:
+    """With several topics the stored topic is the message's, not the config's."""
+    # Arrange
+    consumer_self_mock._topics = ("site-a", "site-b")
+    message = MagicMock()
+    message.key.return_value = b"valid_key"
+    message.value.return_value = b"valid_value"
+    message.topic.return_value = "site-b"
+
+    # Act
+    _process_kafka_error_message(
+        self=consumer_self_mock,
+        error_instance=ValueError("boom"),
+        raise_error=False,
+        store_error_messages=True,
+        redis_client=redis_mock,
+        message=message,
+    )
+
+    # Assert
+    mapping = redis_mock.hset.call_args[1]["mapping"]
+    assert mapping["topic"] == "site-b"
+
+
+def test_error_store_without_a_message_records_every_topic(
+    consumer_self_mock: MagicMock,
+    redis_mock: MagicMock,
+) -> None:
+    """Without a message the record names all topics the consumer reads."""
+    # Arrange
+    consumer_self_mock._topics = ("site-a", "site-b")
+
+    # Act
+    _process_kafka_error_message(
+        self=consumer_self_mock,
+        error_instance=ValueError("no message"),
+        raise_error=False,
+        store_error_messages=True,
+        redis_client=redis_mock,
+        message=None,
+    )
+
+    # Assert
+    mapping = redis_mock.hset.call_args[1]["mapping"]
+    assert mapping["topic"] == "site-a, site-b"

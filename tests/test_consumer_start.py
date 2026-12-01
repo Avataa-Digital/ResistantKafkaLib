@@ -8,7 +8,10 @@ import pytest
 from confluent_kafka import KafkaException
 
 import resistant_kafka_avataa.consumer as consumer_module
-from resistant_kafka_avataa.common_exceptions import KafkaConnectionError
+from resistant_kafka_avataa.common_exceptions import (
+    ConfigurationError,
+    KafkaConnectionError,
+)
 from resistant_kafka_avataa.consumer import ConsumerInitializer
 from resistant_kafka_avataa.consumer_schemas import ConsumerConfig
 
@@ -21,20 +24,32 @@ BROKER = "localhost:9092"
 UNREACHABLE_BROKER = "localhost:9"
 
 
+class _Processor(ConsumerInitializer):
+    """The smallest real processor: services always subclass the base."""
+
+    async def process(self) -> None:
+        return None
+
+
 class _StopLoop(Exception):
     """Breaks the endless polling loop of process_kafka_connection."""
 
 
-class _NeverEndingConsumer:
-    """Stand-in whose process() runs until it is cancelled."""
+class _NeverEndingConsumer(ConsumerInitializer):
+    """Stand-in whose process() runs until it is cancelled.
+
+    The fakes keep their client mock as ``client`` as well: ``_consumer`` is
+    typed ``Consumer`` by the base class, so assertions go through ``client``.
+    """
 
     def __init__(self, name: str, events: list[str] | None = None):
         self._config = MagicMock()
         self._config.processor_name = name
-        self._consumer = MagicMock()
+        self.client = MagicMock()
+        self._consumer = self.client
         self.name = name
         self.events = events if events is not None else []
-        self._consumer.close.side_effect = lambda: self.events.append(
+        self.client.close.side_effect = lambda: self.events.append(
             f"closed:{name}"
         )
         self.running = asyncio.Event()
@@ -53,13 +68,14 @@ class _NeverEndingConsumer:
             raise
 
 
-class _SlowStartConsumer:
+class _SlowStartConsumer(ConsumerInitializer):
     """Stand-in that never finishes starting, to be cancelled mid-startup."""
 
     def __init__(self, name: str):
         self._config = MagicMock()
         self._config.processor_name = name
-        self._consumer = MagicMock()
+        self.client = MagicMock()
+        self._consumer = self.client
         self.starting = asyncio.Event()
 
     async def start(self) -> None:
@@ -70,13 +86,14 @@ class _SlowStartConsumer:
         raise AssertionError("a consumer that never started must not process")
 
 
-class _FakeConsumer:
+class _FakeConsumer(ConsumerInitializer):
     """Minimal stand-in for ConsumerInitializer used by the loop tests."""
 
     def __init__(self, name: str, start_error: Exception | None = None):
         self._config = MagicMock()
         self._config.processor_name = name
-        self._consumer = MagicMock()
+        self.client = MagicMock()
+        self._consumer = self.client
         self._start_error = start_error
         self.processed = 0
 
@@ -92,7 +109,7 @@ class _FakeConsumer:
 def make_config() -> ConsumerConfig:
     """Build a consumer configuration pointing at a topic under test."""
     return ConsumerConfig(
-        topic_to_subscribe=TOPIC,
+        topics_to_subscribe=[TOPIC],
         processor_name=PROCESSOR,
         bootstrap_servers=BROKER,
         group_id="test-group",
@@ -122,13 +139,13 @@ def test_missing_topic_does_not_raise_and_subscribes(
     """A missing topic does not stop the consumer: it subscribes anyway."""
     # Arrange
     kafka_client.list_topics.return_value = make_metadata("some.other.topic")
-    initializer = ConsumerInitializer(config=make_config())
+    initializer = _Processor(config=make_config())
 
     # Act
     asyncio.run(initializer.start())
 
     # Assert
-    initializer._consumer.subscribe.assert_called_once()
+    kafka_client.subscribe.assert_called_once()
 
 
 def test_missing_topic_logs_warning_naming_processor_topic_broker(
@@ -137,7 +154,7 @@ def test_missing_topic_logs_warning_naming_processor_topic_broker(
     """The missing-topic warning names the processor, the topic and the broker."""
     # Arrange
     kafka_client.list_topics.return_value = make_metadata("some.other.topic")
-    initializer = ConsumerInitializer(config=make_config())
+    initializer = _Processor(config=make_config())
 
     # Act
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
@@ -157,7 +174,7 @@ def test_metadata_fetch_failure_does_not_raise(
     """An unreachable broker is a warning, not a startup failure."""
     # Arrange
     kafka_client.list_topics.side_effect = KafkaException("broker is down")
-    initializer = ConsumerInitializer(config=make_config())
+    initializer = _Processor(config=make_config())
 
     # Act
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
@@ -165,7 +182,7 @@ def test_metadata_fetch_failure_does_not_raise(
 
     # Assert
     assert "could not check" in caplog.text
-    initializer._consumer.subscribe.assert_called_once()
+    kafka_client.subscribe.assert_called_once()
 
 
 def test_existing_topic_logs_no_warning(
@@ -174,7 +191,7 @@ def test_existing_topic_logs_no_warning(
     """The happy path stays silent at WARNING level."""
     # Arrange
     kafka_client.list_topics.return_value = make_metadata(TOPIC)
-    initializer = ConsumerInitializer(config=make_config())
+    initializer = _Processor(config=make_config())
 
     # Act
     with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
@@ -182,7 +199,7 @@ def test_existing_topic_logs_no_warning(
 
     # Assert
     assert caplog.records == []
-    initializer._consumer.subscribe.assert_called_once()
+    kafka_client.subscribe.assert_called_once()
 
 
 def test_rejected_configuration_raises_kafka_connection_error(
@@ -198,7 +215,7 @@ def test_rejected_configuration_raises_kafka_connection_error(
 
     # Act
     with pytest.raises(KafkaConnectionError) as raised:
-        ConsumerInitializer(config=make_config())
+        _Processor(config=make_config())
 
     # Assert — our type, our processor named, their exception kept as the cause
     assert PROCESSOR in str(raised.value)
@@ -211,7 +228,7 @@ def test_topic_check_uses_the_consumer_and_builds_no_second_client(
     """The topic list is read through the consumer's own client, not an admin one."""
     # Arrange
     kafka_client.list_topics.return_value = make_metadata(TOPIC)
-    initializer = ConsumerInitializer(config=make_config())
+    initializer = _Processor(config=make_config())
 
     # Act
     asyncio.run(initializer.start())
@@ -231,7 +248,7 @@ def test_the_client_queue_is_served_before_metadata_is_requested(
     """
     # Arrange
     kafka_client.list_topics.return_value = make_metadata(TOPIC)
-    initializer = ConsumerInitializer(config=make_config())
+    initializer = _Processor(config=make_config())
 
     # Act
     asyncio.run(initializer.start())
@@ -256,7 +273,7 @@ def test_starting_a_consumer_emits_no_librdkafka_config_warnings(
     monkeypatch.setattr(consumer_module, "_TOPIC_METADATA_TIMEOUT_SECONDS", 0.5)
     config = make_config()
     config.bootstrap_servers = UNREACHABLE_BROKER
-    initializer = ConsumerInitializer(config=config)
+    initializer = _Processor(config=config)
 
     # Act
     try:
@@ -320,7 +337,7 @@ def test_consumer_that_failed_to_start_is_closed() -> None:
         )
 
     # Assert — closed although it never reached processing
-    failing._consumer.close.assert_called_once()
+    failing.client.close.assert_called_once()
     assert failing.processed == 0
 
 
@@ -335,8 +352,8 @@ def test_started_consumers_are_closed_when_a_processor_fails() -> None:
         asyncio.run(consumer_module.process_kafka_connection([first, second]))
 
     # Assert
-    first._consumer.close.assert_called_once()
-    second._consumer.close.assert_called_once()
+    first.client.close.assert_called_once()
+    second.client.close.assert_called_once()
 
 
 def test_remaining_processors_are_cancelled_before_their_client_is_closed() -> (
@@ -383,7 +400,7 @@ def test_consumers_are_closed_when_the_connection_is_cancelled() -> None:
 
     # Assert
     assert endless.cancelled is True
-    endless._consumer.close.assert_called_once()
+    endless.client.close.assert_called_once()
 
 
 def test_failed_consumer_is_closed_while_the_connection_keeps_running() -> None:
@@ -406,8 +423,8 @@ def test_failed_consumer_is_closed_while_the_connection_keeps_running() -> None:
         await endless.running.wait()
 
         # The connection is alive and polling right now.
-        failing._consumer.close.assert_called_once()
-        endless._consumer.close.assert_not_called()
+        failing.client.close.assert_called_once()
+        endless.client.close.assert_not_called()
 
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -417,8 +434,8 @@ def test_failed_consumer_is_closed_while_the_connection_keeps_running() -> None:
     asyncio.run(scenario())
 
     # Assert — and it is still closed exactly once, not twice
-    failing._consumer.close.assert_called_once()
-    endless._consumer.close.assert_called_once()
+    failing.client.close.assert_called_once()
+    endless.client.close.assert_called_once()
 
 
 def test_consumers_are_closed_when_cancelled_during_startup() -> None:
@@ -439,7 +456,7 @@ def test_consumers_are_closed_when_cancelled_during_startup() -> None:
     asyncio.run(scenario())
 
     # Assert
-    slow._consumer.close.assert_called_once()
+    slow.client.close.assert_called_once()
 
 
 def test_unexpected_start_error_is_not_turned_into_a_skipped_consumer() -> None:
@@ -453,4 +470,128 @@ def test_unexpected_start_error_is_not_turned_into_a_skipped_consumer() -> None:
         asyncio.run(consumer_module.process_kafka_connection([broken, working]))
 
     assert working.processed == 0
-    working._consumer.close.assert_called_once()
+    working.client.close.assert_called_once()
+
+
+# --- Subscription to a list of topics (georeservation: one processor reads the
+# --- topics of both sites, whichever of them is being written to).
+
+
+def make_topics_config(**topic_fields) -> ConsumerConfig:
+    """Build a consumer configuration with the given topic fields."""
+    return ConsumerConfig(
+        processor_name=PROCESSOR,
+        bootstrap_servers=BROKER,
+        group_id="test-group",
+        **topic_fields,
+    )
+
+
+def test_consumer_subscribes_to_every_listed_topic(
+    kafka_client: MagicMock,
+) -> None:
+    """One consumer subscribes to all listed topics in a single call."""
+    # Arrange
+    kafka_client.list_topics.return_value = make_metadata("site-a", "site-b")
+    config = make_topics_config(topics_to_subscribe=["site-a", "site-b"])
+    initializer = _Processor(config=config)
+
+    # Act
+    asyncio.run(initializer.start())
+
+    # Assert
+    kafka_client.subscribe.assert_called_once()
+    assert kafka_client.subscribe.call_args.kwargs["topics"] == [
+        "site-a",
+        "site-b",
+    ]
+
+
+def test_duplicate_topics_are_subscribed_once_in_the_given_order(
+    kafka_client: MagicMock,
+) -> None:
+    """Duplicates are dropped and the order of first appearance is kept."""
+    # Arrange
+    kafka_client.list_topics.return_value = make_metadata("site-a", "site-b")
+    config = make_topics_config(
+        topics_to_subscribe=["site-b", "site-a", "site-b"]
+    )
+    initializer = _Processor(config=config)
+
+    # Act
+    asyncio.run(initializer.start())
+
+    # Assert
+    assert kafka_client.subscribe.call_args.kwargs["topics"] == [
+        "site-b",
+        "site-a",
+    ]
+
+
+def test_each_missing_topic_is_warned_about_after_one_metadata_request(
+    kafka_client: MagicMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Metadata is fetched once; only the missing topic gets a warning."""
+    # Arrange
+    kafka_client.list_topics.return_value = make_metadata("site-a")
+    config = make_topics_config(topics_to_subscribe=["site-a", "site-b"])
+    initializer = _Processor(config=config)
+
+    # Act
+    with caplog.at_level(logging.WARNING, logger=LOGGER_NAME):
+        asyncio.run(initializer.start())
+
+    # Assert
+    kafka_client.list_topics.assert_called_once()
+    assert len(caplog.records) == 1
+    message = caplog.records[0].getMessage()
+    assert "'site-b'" in message
+    assert "'site-a'" not in message
+
+
+@pytest.mark.parametrize(
+    "topic_fields",
+    [
+        {"topics_to_subscribe": []},
+        {"topics_to_subscribe": ["site-a", ""]},
+        {},
+        {"topics_to_subscribe": ["site-a"], "topic_to_subscribe": "site-a"},
+    ],
+    ids=["empty-list", "empty-name", "neither-field", "both-fields"],
+)
+def test_unusable_topic_configuration_raises_before_the_client_is_built(
+    monkeypatch: pytest.MonkeyPatch, topic_fields: dict
+) -> None:
+    """A bad topic setup is our ConfigurationError, and no client is leaked."""
+    # Arrange
+    consumer_class = MagicMock()
+    monkeypatch.setattr(consumer_module, "Consumer", consumer_class)
+    config = make_topics_config(**topic_fields)
+
+    # Act
+    with pytest.raises(ConfigurationError) as raised:
+        _Processor(config=config)
+
+    # Assert — a client built before the error would never be closed
+    assert PROCESSOR in str(raised.value)
+    consumer_class.assert_not_called()
+
+
+def test_deprecated_single_topic_still_subscribes_and_warns(
+    kafka_client: MagicMock,
+) -> None:
+    """The pre-0.9.8b19 field works as [topic] and points at the caller."""
+    # Arrange
+    kafka_client.list_topics.return_value = make_metadata(TOPIC)
+    config = make_topics_config(topic_to_subscribe=TOPIC)
+
+    # Act
+    with pytest.warns(
+        DeprecationWarning, match="topics_to_subscribe"
+    ) as caught:
+        initializer = _Processor(config=config)
+    asyncio.run(initializer.start())
+
+    # Assert — the warning names this file, not the library internals
+    assert kafka_client.subscribe.call_args.kwargs["topics"] == [TOPIC]
+    assert caught[0].filename == __file__
